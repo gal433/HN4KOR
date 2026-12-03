@@ -5,10 +5,12 @@ Copy the Hacker News plugin to a Kindle that runs KOReader, over SSH.
 .DESCRIPTION
 On the Kindle, start KOReader's SSH server first:
 Tools > More tools > SSH server > Start SSH server (port 2222 by default).
-For a login without a password, put your public key in
-koreader/settings/SSH/authorized_keys on the Kindle, or turn on
-"Login without password" (only on a network that you trust).
 
+Login: with "Login without password" turned on, press Enter at the password
+prompt. With an SSH key, put the public key in
+koreader/settings/SSH/authorized_keys on the Kindle.
+
+The copy uses tar over SSH, because the Kindle has no scp program.
 After the copy, restart KOReader to load the new plugin version.
 
 .EXAMPLE
@@ -22,12 +24,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$src = Join-Path $PSScriptRoot "hackernews.koplugin"
-$target = "${User}@${KindleHost}:${KOReaderDir}/plugins/"
+$plugins = "$KOReaderDir/plugins"
 
-Write-Host "Copying $src to $target ..."
-# -O uses the classic scp protocol. The SSH server in KOReader (dropbear) has no SFTP.
-& scp -O -P $Port -r $src $target
-if ($LASTEXITCODE -ne 0) { throw "scp failed with exit code $LASTEXITCODE" }
+Write-Host "Copying hackernews.koplugin to ${User}@${KindleHost}:$plugins ..."
+# Run the pipe in cmd.exe: Windows PowerShell 5.1 changes binary data in pipes between programs.
+$cmd = "tar -cf - -C `"$PSScriptRoot`" hackernews.koplugin | ssh -p $Port -o ConnectTimeout=10 ${User}@${KindleHost} `"tar -xf - -C $plugins && md5sum $plugins/hackernews.koplugin/*.lua`""
+cmd /c $cmd
+if ($LASTEXITCODE -ne 0) { throw "Copy failed with exit code $LASTEXITCODE" }
 
 Write-Host "Done. Restart KOReader to load the plugin (Menu > Exit > Restart KOReader)."

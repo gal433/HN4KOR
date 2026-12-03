@@ -57,6 +57,8 @@ than 7 days. The cache folder is not in your library.
 ### Deploy to the Kindle over SSH
 
 1. On the Kindle, in KOReader: Tools > More tools > SSH server > Start SSH server.
+   Turn on "Login without password" (then press Enter at the password prompt),
+   or add your public key to `koreader/settings/SSH/authorized_keys`.
 2. On the PC:
 
 ```powershell
