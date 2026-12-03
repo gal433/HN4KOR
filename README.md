@@ -4,9 +4,13 @@ A KOReader plugin to read Hacker News on an e-ink device (made for a jailbroken
 Kindle Paperwhite). It needs no server and no account.
 
 - The story list is a native KOReader list: Top, New, Best, Ask HN, Show HN.
-- Articles and comments open as HTML files in the normal KOReader reader, so
-  pages, fonts, margins and highlights work as they do for books.
+- A tap opens the article with the comments below it, in the normal KOReader
+  reader. Pages, fonts, margins and highlights work as they do for books.
+- A background process downloads the stories of the list, so most stories
+  open at once.
+- Story files do not show in your History, so History keeps only your books.
 - The plugin removes menus, ads, scripts and images from articles.
+- A comment limit (default 300) keeps long threads fast to open.
 - "Save for offline" copies a story to the `Hacker News` folder in your library.
 
 ## Install
@@ -14,7 +18,8 @@ Kindle Paperwhite). It needs no server and no account.
 1. Copy the `hackernews.koplugin` folder to `koreader/plugins/` on the device.
    Use USB, or use `deploy.ps1` (see below).
 2. Restart KOReader.
-3. Open the top menu, select the Tools tab, then select **Hacker News**.
+3. Open the top menu, select the Tools tab, then select **Hacker News** (the
+   first item).
 
 Optional: add a gesture. Go to Settings > Taps and gestures > Gesture manager,
 select a gesture, then select General > **Hacker News**.
@@ -23,11 +28,11 @@ select a gesture, then select General > **Hacker News**.
 
 | Where | Action |
 |---|---|
-| Story list | Tap a story to open the story menu. |
-| Story list | Tap the menu icon (top left) to change the feed or to refresh. |
+| Story list | Tap a story to open the article with the comments below it. |
+| Story list | Hold a story for more: article only, comments only, download again, save for offline. |
+| Story list | Tap the menu icon (top left) to change the feed, refresh, or set the comment limit. |
 | Story list | Tap **Load more stories…** at the end of the list for the next 30. |
-| Story menu | Select **Read article**, **Read comments**, **Article + comments** or **Save for offline**. |
-| Reader | Use "Open previous document" (or History) to go back to your book. |
+| Reader | Use "Open previous document" to go back to your book. |
 
 Every number in the list is "points · comments".
 
@@ -51,6 +56,11 @@ Files:
 
 Cache: `koreader/cache/hackernews/`. The plugin deletes files that are older
 than 7 days. The cache folder is not in your library.
+
+Background download: when the list shows, a child process (KOReader's
+`runInSubProcess`) downloads each story that has no file newer than 30 minutes.
+A tap opens the cached file if it is newer than 6 hours, else it downloads the
+story first.
 
 ## Development
 
@@ -89,3 +99,7 @@ python tests/run_tests.py --live   # also call the real Hacker News APIs
 - Article extraction is a simple heuristic, not a full Readability port.
 - Only the top-level comments are in Hacker News rank order. Replies are in
   time order.
+- With a comment limit, one top-level thread can use at most 1/5 of the limit,
+  so long threads do not push out the others.
+- A custom Tools menu order (in `settings/filemanager_menu_order.lua`)
+  replaces ours; the item then shows at the end of the Tools tab.

@@ -163,6 +163,37 @@ test("comments caps indentation for deep threads", function()
     assert(root)
 end)
 
+test("comment limit: global cap and per-thread cap", function()
+    local function thread(id, replies)
+        local kids = {}
+        for i = 1, replies do kids[i] = { id = id * 100 + i, author = "r", text = "<p>r</p>", children = {} } end
+        return { id = id, author = "t" .. id, text = "<p>top" .. id .. "</p>", children = kids }
+    end
+    local nodes = { thread(1, 50), thread(2, 50), thread(3, 2) }
+    local html, shown, total = HnRender.comments(nodes, 0)
+    eq(shown, 105); eq(total, 105)
+    html, shown, total = HnRender.comments(nodes, 0, 50) -- 10 per thread
+    eq(total, 105)
+    eq(shown, 23)
+    has(html, "top1"); has(html, "top2"); has(html, "top3")
+    html, shown = HnRender.comments(nodes, 0, 12) -- global cap stops in thread 2
+    eq(shown, 12)
+    hasnot(html, "top3")
+end)
+
+test("buildDocument shows a note when comments are cut", function()
+    local nodes = {}
+    for i = 1, 30 do nodes[i] = { id = i, author = "a", text = "<p>x</p>", children = {} } end
+    local doc = HnRender.buildDocument({ id = 5, title = "T" },
+        { include_comments = true, tree = { children = nodes }, comment_limit = 20 })
+    has(doc, "<h2>Comments (20 of 30)</h2>")
+    has(doc, "Showing 20 of 30 comments.")
+    doc = HnRender.buildDocument({ id = 5, title = "T" },
+        { include_comments = true, tree = { children = nodes }, comment_limit = 0 })
+    has(doc, "<h2>Comments (30)</h2>")
+    hasnot(doc, "Showing")
+end)
+
 test("buildDocument article + comments", function()
     local story = { id = 1, title = "A <b> title", url = "https://x.com/a", points = 5, comments = 3, author = "dan", time = 0 }
     local doc = HnRender.buildDocument(story, {
@@ -305,6 +336,11 @@ local lfs_stub = {
     end,
 }
 
+local net = { connected = false }
+local scheduled, removed_history, subprocesses = {}, {}, {}
+local order_fm = { tools = { "read_timer", "calibre", "more_tools" } }
+local order_reader = { tools = { "read_timer", "more_tools" } }
+
 local stubs = {
     ["ui/widget/buttondialog"] = { new = function(cls, o) o.kind = "ButtonDialog"; return new(cls, o) end },
     ["datastorage"] = { getDataDir = function() return TMP_DIR .. "/koreader" end },
@@ -315,11 +351,15 @@ local stubs = {
         new = function(cls, o) o.kind = "Menu"; return new(cls, o) end,
         switchItemTable = function(self, title, items, n) self.title, self.item_table, self.itemnumber = title, items, n end,
     },
-    ["ui/network/manager"] = { runWhenOnline = function(_, cb) cb() end },
+    ["ui/network/manager"] = {
+        runWhenOnline = function(_, cb) cb() end,
+        isConnected = function() return net.connected end,
+    },
     ["ui/uimanager"] = {
         show = function(_, w) shown[#shown + 1] = w end,
         close = function(_, w) closed[#closed + 1] = w end,
         forceRePaint = function() end,
+        scheduleIn = function(_, sec, fn) scheduled[#scheduled + 1] = { sec = sec, fn = fn } end,
     },
     ["ui/widget/container/widgetcontainer"] = {
         extend = function(cls, o) o = o or {}; o.__index = o; return setmetatable(o, { __index = cls }) end,
@@ -331,11 +371,28 @@ local stubs = {
             return (s:gsub("%%(%d)", function(i) return tostring(args[tonumber(i)]) end))
         end,
         purgeDir = function() end,
+        realpath = function(p) return p end,
+        -- Runs the "child" at once, in this process.
+        runInSubProcess = function(fn)
+            local pid = 1000 + #subprocesses
+            subprocesses[#subprocesses + 1] = { pid = pid, done = false }
+            fn(pid)
+            return pid
+        end,
+        isSubProcessDone = function(pid)
+            for _i, sp in ipairs(subprocesses) do
+                if sp.pid == pid then return sp.done end
+            end
+            return true
+        end,
     },
     ["libs/libkoreader-lfs"] = lfs_stub,
     ["logger"] = { warn = function(...) print("     [warn]", ...) end, dbg = function() end, info = function() end },
     ["gettext"] = setmetatable({}, { __call = function(_, s) return s end }),
     ["apps/reader/readerui"] = { showReader = function(_, path) opened[#opened + 1] = { how = "showReader", path = path } end },
+    ["readhistory"] = { removeItemByPath = function(_, path) removed_history[#removed_history + 1] = path end },
+    ["ui/elements/filemanager_menu_order"] = order_fm,
+    ["ui/elements/reader_menu_order"] = order_reader,
 }
 stubs["ui/widget/container/widgetcontainer"].__index = stubs["ui/widget/container/widgetcontainer"]
 for name, mod in pairs(stubs) do
@@ -350,6 +407,11 @@ local function last(kind)
     for i = #shown, 1, -1 do
         if shown[i].kind == kind then return shown[i] end
     end
+end
+
+local function readFile(path)
+    local f = assert(io.open(path, "rb")); local data = f:read("*a"); f:close()
+    return data
 end
 
 -- On a device these folders always exist.
@@ -371,6 +433,13 @@ test("main.lua loads and registers menu and gesture action", function()
     _G.__plugin = plugin
 end)
 
+test("menu item is first in the Tools tab, once", function()
+    Plugin2 = getmetatable(_G.__plugin).__index
+    Plugin2:new{ ui = fake_fm } -- a second instance must not add it again
+    eq(order_fm.tools[1], "hackernews"); eq(order_fm.tools[2], "read_timer"); eq(#order_fm.tools, 4)
+    eq(order_reader.tools[1], "hackernews"); eq(#order_reader.tools, 3)
+end)
+
 test("menu shows the cached story list", function()
     local plugin = _G.__plugin
     plugin:onShowHackerNews()
@@ -389,49 +458,83 @@ test("feed dialog switches to a new feed", function()
     plugin.menu.onLeftButtonTap()
     local dialog = last("ButtonDialog")
     eq(dialog.buttons[1][1].text, "Top (current)")
+    eq(dialog.buttons[7][1].text, "Comment limit: 300")
     dialog.buttons[4][1].callback() -- Ask HN
     eq(settings.hackernews_feed, "ask")
     eq(plugin.menu.title, "Hacker News · Ask HN")
     eq(#plugin.menu.item_table, 1)
 end)
 
-test("story dialog opens comments in the file manager", function()
+test("comment limit dialog saves the setting", function()
     local plugin = _G.__plugin
-    responses[A .. "items/10"] = { id = 10, children = { { id = 11, author = "x", text = "<p>Nice</p>" } } }
-    local story = HnApi:getStories("top")[2] -- "Ten", has a URL
-    plugin:showStoryDialog(story)
+    plugin:showLimitDialog()
     local dialog = last("ButtonDialog")
-    eq(#dialog.buttons, 4)
-    eq(dialog.buttons[2][1].text, "Read comments (2)")
-    dialog.buttons[2][1].callback()
+    eq(dialog.buttons[1][2].text, "[300]")
+    eq(dialog.buttons[1][4].text, "all")
+    dialog.buttons[1][1].callback()
+    eq(settings.hackernews_comment_limit, 100)
+    eq(plugin:commentLimit(), 100)
+    settings.hackernews_comment_limit = nil
+end)
+
+responses[A .. "items/10"] = { id = 10, children = { { id = 11, author = "x", text = "<p>Nice</p>" } } }
+responses["https://ten.com"] = { _body = "<html><body><article><p>" .. string.rep("Words. ", 100)
+    .. "</p></article></body></html>", _headers = { ["content-type"] = "text/html; charset=utf-8" } }
+
+test("long press shows the story options", function()
+    local plugin = _G.__plugin
+    settings.hackernews_feed = "top"
+    plugin:onShowHackerNews()
+    local item = plugin.menu.item_table[2]
+    eq(plugin.menu:onMenuHold(item), true)
+    local dialog = last("ButtonDialog")
+    eq(#dialog.buttons, 5)
+    eq(dialog.buttons[1][1].text, "Open (article + comments)")
+    eq(dialog.buttons[3][1].text, "Comments only (2)")
+    dialog.buttons[3][1].callback()
     local o = opened[#opened]
     eq(o.how, "showReader")
     has(o.path, "/koreader/cache/hackernews/hn_10_comments.html")
-    local f = assert(io.open(o.path, "rb")); local html = f:read("*a"); f:close()
-    has(html, "<p>Nice</p>")
+    has(readFile(o.path), "<p>Nice</p>")
     eq(plugin.menu, nil, "list was not closed")
 end)
 
-test("article + comments in the reader uses switchDocument", function()
+test("tap opens article + comments, in the reader with switchDocument", function()
     local switched
     local plugin = getmetatable(_G.__plugin).__index:new{ ui = {
         menu = fake_fm.menu, document = {},
         switchDocument = function(_, path) switched = path end,
     } }
-    responses["https://ten.com"] = { _body = "<html><body><article><p>" .. string.rep("Words. ", 100)
-        .. "</p></article></body></html>", _headers = { ["content-type"] = "text/html; charset=utf-8" } }
-    local story = HnApi:getStories("top")[2]
-    plugin:openStory(story, { article = true, comments = true })
+    plugin:onShowHackerNews()
+    plugin.menu.item_table[2].callback() -- a tap
     has(switched, "hn_10_full.html")
-    local f = assert(io.open(switched, "rb")); local html = f:read("*a"); f:close()
+    local html = readFile(switched)
     has(html, "<h2>Article</h2>"); has(html, "Words."); has(html, "<h2>Comments (1)</h2>")
+    assert(html:find("Words.", 1, true) < html:find("Nice", 1, true), "comments must be below the article")
+end)
+
+test("a fresh cached story opens without the network", function()
+    local plugin = _G.__plugin
+    plugin:onShowHackerNews()
+    local before_req, before_open = #requested, #opened
+    plugin.menu.item_table[2].callback()
+    eq(#requested, before_req, "used the network")
+    eq(#opened, before_open + 1)
+    has(opened[#opened].path, "hn_10_full.html")
+end)
+
+test("download again ignores the cache", function()
+    local plugin = _G.__plugin
+    local before = #requested
+    plugin:openStory(HnApi:getStories("top")[2], { article = true, comments = true }, { reload = true })
+    assert(#requested > before, "did not download")
 end)
 
 test("save for offline copies to the home folder", function()
     local plugin = _G.__plugin
     local story = HnApi:getStories("top")[2]
     local before = #opened
-    plugin:openStory(story, { article = true, comments = true, save = true })
+    plugin:openStory(story, { article = true, comments = true }, { save = true })
     eq(#opened, before, "save should not open the file")
     local msg = last("InfoMessage")
     has(msg.text, "Saved to:")
@@ -444,6 +547,63 @@ test("network errors show a message and do not open anything", function()
     plugin:openStory({ id = 999, title = "Gone" }, { comments = true })
     eq(#opened, before)
     has(last("InfoMessage").text, "Could not load from Hacker News.")
+end)
+
+test("story files are removed from History, books are not", function()
+    local plugin = _G.__plugin
+    plugin.ui.document = { file = TMP_DIR .. "/koreader/cache/hackernews/hn_10_full.html" }
+    plugin:onReaderReady()
+    eq(#removed_history, 1)
+    has(removed_history[1], "hn_10_full.html")
+    plugin.ui.document = { file = TMP_DIR .. "/documents/Hacker News/Ten.html" }
+    plugin:onReaderReady()
+    plugin.ui.document = { file = "/mnt/us/documents/book.epub" }
+    plugin:onReaderReady()
+    eq(#removed_history, 1)
+    plugin.ui.document = nil
+end)
+
+test("background download writes the missing stories only", function()
+    local plugin = _G.__plugin
+    net.connected = true
+    for _i, id in ipairs({ 30, 20, 40, 50 }) do
+        responses[A .. "items/" .. id] = { id = id, children = { { id = id * 10, author = "u", text = "<p>c" .. id .. "</p>" } } }
+    end
+    local before_sp, before_req = #subprocesses, #requested
+    plugin:startPrefetch("top")
+    eq(#subprocesses, before_sp + 1, "no background process")
+    for _i, id in ipairs({ 30, 20, 40, 50 }) do
+        local html = readFile(plugin:storyPath({ id = id }, { article = true, comments = true }))
+        has(html, "<p>c" .. id .. "</p>")
+    end
+    -- hn_10_full.html was fresh, so story 10 was not downloaded again.
+    for i = before_req + 1, #requested do
+        assert(not requested[i]:find("items/10", 1, true), "downloaded a fresh story again")
+    end
+    eq(#scheduled > 0, true, "no poll scheduled")
+end)
+
+test("background download waits for a running one, then runs again", function()
+    local plugin = _G.__plugin
+    local sp = subprocesses[#subprocesses]
+    local before_sp = #subprocesses
+    HnApi.state.prefetch.again = nil
+    plugin:startPrefetch("top") -- still "running"
+    eq(#subprocesses, before_sp)
+    eq(HnApi.state.prefetch.again, "top")
+    sp.done = true
+    scheduled[#scheduled].fn() -- poll: done, so it starts again (nothing left to do)
+    eq(HnApi.state.prefetch.again, nil)
+    eq(#subprocesses, before_sp, "all stories are fresh, so no new process")
+end)
+
+test("no background download without a network", function()
+    local plugin = _G.__plugin
+    net.connected = false
+    local before_sp = #subprocesses
+    os.remove(plugin:storyPath({ id = 30 }, { article = true, comments = true }))
+    plugin:startPrefetch("top")
+    eq(#subprocesses, before_sp)
 end)
 
 print(string.format("\n%d passed, %d failed", passed, failures))

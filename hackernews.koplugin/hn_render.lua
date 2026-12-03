@@ -228,13 +228,34 @@ function HnRender.document(title, body)
     })
 end
 
-local function renderComments(nodes, depth, out, now, counter)
+-- Number of comments with text in a tree.
+local function countTree(nodes)
+    local n = 0
     for _i, c in ipairs(nodes or {}) do
+        if type(c) == "table" then
+            if str(c.text) then n = n + 1 end
+            n = n + countTree(tbl(c.children))
+        end
+    end
+    return n
+end
+HnRender.countComments = countTree
+
+-- counter: { n = shown, limit = max shown, per_thread = max shown per top-level thread }
+-- budget: what is left for the current top-level thread.
+local function renderComments(nodes, depth, out, now, counter, budget)
+    for _i, c in ipairs(nodes or {}) do
+        if counter.n >= counter.limit then return end
         if type(c) == "table" then
             local text = str(c.text)
             local kids = tbl(c.children)
             if text or (kids and #kids > 0) then
-                if text then counter.n = counter.n + 1 end
+                if depth == 0 then budget = { left = counter.per_thread } end
+                if budget.left <= 0 then return end
+                if text then
+                    counter.n = counter.n + 1
+                    budget.left = budget.left - 1
+                end
                 local level = math.min(depth, HnRender.MAX_INDENT)
                 local head = escape(str(c.author) or "[deleted]")
                 local ago = HnRender.timeAgo(num(c.created_at_i), now)
@@ -247,17 +268,26 @@ local function renderComments(nodes, depth, out, now, counter)
                 out[#out + 1] = '<p class="ca">' .. head .. "</p>"
                 out[#out + 1] = text or '<p class="gone">[deleted]</p>'
                 out[#out + 1] = "</div>"
-                renderComments(kids, depth + 1, out, now, counter)
+                renderComments(kids, depth + 1, out, now, counter, budget)
             end
         end
     end
 end
 
---- HTML for a comment tree. Returns html, number of comments.
-function HnRender.comments(nodes, now)
-    local out, counter = {}, { n = 0 }
-    renderComments(nodes, 0, out, now, counter)
-    return table.concat(out, "\n"), counter.n
+--[[--
+HTML for a comment tree. Returns html, number shown, total number.
+
+With a limit, each top-level thread can use at most 1/5 of the limit (at least
+10), so one very long thread does not push out all the other threads.
+Use limit nil or 0 for no limit.
+]]
+function HnRender.comments(nodes, now, limit)
+    local total = countTree(nodes)
+    if not limit or limit <= 0 then limit = math.huge end
+    local per_thread = limit == math.huge and math.huge or math.max(10, math.ceil(limit / 5))
+    local out, counter = {}, { n = 0, limit = limit, per_thread = per_thread }
+    renderComments(nodes, 0, out, now, counter, nil)
+    return table.concat(out, "\n"), counter.n, total
 end
 
 --[[--
@@ -270,6 +300,7 @@ Build the full HTML file for a story.
   include_article (bool)
   tree (table|nil)            Algolia item with .children
   include_comments (bool)
+  comment_limit (number|nil)  max comments to show, nil or 0 for all
   now (number|nil)
 ]]
 function HnRender.buildDocument(story, opts)
@@ -299,9 +330,18 @@ function HnRender.buildDocument(story, opts)
     end
 
     if opts.include_comments then
-        local html, count = HnRender.comments(opts.tree and tbl(opts.tree.children), now)
-        out[#out + 1] = string.format("<h2>Comments (%d)</h2>", count)
-        out[#out + 1] = count > 0 and html or '<p class="note">No comments yet.</p>'
+        local html, shown, total = HnRender.comments(opts.tree and tbl(opts.tree.children), now, opts.comment_limit)
+        if shown < total then
+            out[#out + 1] = string.format("<h2>Comments (%d of %d)</h2>", shown, total)
+        else
+            out[#out + 1] = string.format("<h2>Comments (%d)</h2>", total)
+        end
+        out[#out + 1] = shown > 0 and html or '<p class="note">No comments yet.</p>'
+        if shown < total then
+            out[#out + 1] = string.format('<p class="note">Showing %d of %d comments. '
+                .. "To see more, change the comment limit in the Hacker News menu, "
+                .. "or read them at news.ycombinator.com/item?id=%s</p>", shown, total, tostring(story.id))
+        end
     end
     return HnRender.document(story.title or "Hacker News", table.concat(out, "\n"))
 end
